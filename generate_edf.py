@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """
-Automated EDF Word Form Generator from Tally/Excel Sales Register.
+Automated EDF Word Form Generator from Excel (`Sales Register` + `EDF Details`).
 
-Reads a Tally Sales Register Excel file (such as `ewpl.xls` / `.xlsx`),
-extracts company header info and all export invoices, converts total INR
-into Indian words, and populates the RBI Export Declaration Form (`EDF.docx`)
-using Section 2B — without requiring any third-party Python libraries!
-
-Usage examples:
-  python3 generate_edf.py --excel ewpl.xls --total-inr 4284812.89
-  python3 generate_edf.py --excel ewpl.xls --exchange-rate 95.17 --sac 998313 --ad-code 6390009
+- Double-clicking `generate_edf.py` on Windows/macOS/Linux opens a desktop GUI
+  window (Tkinter) with Browse buttons to select your Excel file, Word template,
+  and output Word file!
+- If no GUI display is available, falls back to an interactive terminal menu
+  (and pauses at the end so the window never closes before you read the result).
+- Can also be run non-interactively via CLI flags:
+    python3 generate_edf.py --cli --excel ewpl.xls --output EDF_Filled.docx
 """
 
 import argparse
@@ -18,15 +17,15 @@ import datetime
 import os
 import re
 import sys
+import traceback
 import xml.etree.ElementTree as ET
 import zipfile
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 W = f"{{{W_NS}}}"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 
-# Register common WordprocessingML namespaces so output XML stays clean
 WORD_NAMESPACES = {
     "wpc": "http://schemas.microsoft.com/office/word/2010/wordprocessingCanvas",
     "cx": "http://schemas.microsoft.com/office/drawing/2014/chartex",
@@ -80,15 +79,12 @@ UK_KEYWORDS = [
 
 
 def clean_address(addr: str) -> str:
-    """Clean duplicate commas and trailing punctuation from Tally addresses."""
     s = re.sub(r",\s*,+", ",", addr or "")
     s = re.sub(r"\s+", " ", s).strip()
-    s = s.rstrip(",").strip()
-    return s
+    return s.rstrip(",").strip()
 
 
 def infer_country(address: str, buyer_name: str = "") -> str:
-    """Infer destination country from buyer address / entity suffix."""
     text = f"{address} {buyer_name}".strip()
     lower = text.lower()
 
@@ -105,7 +101,6 @@ def infer_country(address: str, buyer_name: str = "") -> str:
     if "germany" in lower or "gmbh" in lower:
         return "Germany"
 
-    # Check US 2-letter state codes or keywords or LLC/Inc
     tokens = re.findall(r"\b[A-Z]{2}\b", address or "")
     if any(tok in US_STATES for tok in tokens) or any(k in lower for k in US_KEYWORDS):
         return "USA"
@@ -189,12 +184,25 @@ def format_standard_number(amount: Decimal) -> str:
     return f"{amt:,.2f}"
 
 
+def parse_decimal_safe(val: str):
+    if val is None:
+        return None
+    cleaned = re.sub(r"[^\d.\-]", "", str(val).strip())
+    if not cleaned:
+        return None
+    try:
+        return Decimal(cleaned)
+    except InvalidOperation:
+        return None
+
+
 # ---------------------------------------------------------------------------
-# 3. Excel Reader (Supports OOXML .xlsx / Tally .xls saved as OOXML, plus xlrd fallback)
+# 3. Multi-Sheet Excel Reader (`Sales Register` + `EDF Details`)
 # ---------------------------------------------------------------------------
 
 def excel_serial_to_date_str(val: str) -> str:
-    """Convert Excel date serial (e.g. 46296) or date string to DD-MMM-YYYY."""
+    if not val:
+        return ""
     try:
         serial = int(float(val))
         if 20000 < serial < 80000:
@@ -202,22 +210,29 @@ def excel_serial_to_date_str(val: str) -> str:
             return dt.strftime("%d-%b-%Y")
     except (ValueError, TypeError):
         pass
+    s = str(val).strip()
+    if " " in s and re.match(r"^\d{4}-\d{2}-\d{2}\s", s):
+        s = s.split(" ")[0]
     for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%d-%b-%y", "%d-%b-%Y"):
         try:
-            return datetime.datetime.strptime(str(val).strip(), fmt).strftime("%d-%b-%Y")
+            return datetime.datetime.strptime(s, fmt).strftime("%d-%b-%Y")
         except ValueError:
             continue
-    return str(val).strip()
+    return s
 
 
-def read_excel_rows(excel_path: str):
-    """Return list of rows (each row is a dict of col_letter -> string value) and detected currency."""
+def read_excel_workbook(excel_path: str):
+    """Return (sheets_dict[sheet_name -> list of row_dicts], detected_currency)."""
     with open(excel_path, "rb") as f:
         magic = f.read(4)
 
-    # Case 1: OOXML Zip format (.xlsx or Tally .xls saved as OOXML zip, like ewpl.xls)
     if magic == b"PK\x03\x04":
-        ns = {"main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+        ns = {
+            "main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+            "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        }
+        rel_ns = {"rel": "http://schemas.openxmlformats.org/package/2006/relationships"}
+
         with zipfile.ZipFile(excel_path, "r") as z:
             shared = []
             if "xl/sharedStrings.xml" in z.namelist():
@@ -235,71 +250,113 @@ def read_excel_rows(excel_path: str):
                 elif "$" in styles_xml or "USD" in styles_xml:
                     detected_currency = "USD"
 
-            sheet_files = sorted(
-                n for n in z.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
-            )
-            ws = ET.fromstring(z.read(sheet_files[0]))
-            rows = []
-            for row_el in ws.findall(".//main:row", ns):
-                row_dict = {}
-                for c in row_el.findall("main:c", ns):
-                    ref = c.attrib.get("r", "")
-                    col_letters = "".join(ch for ch in ref if ch.isalpha())
-                    ctype = c.attrib.get("t")
-                    v_el = c.find("main:v", ns)
-                    is_el = c.find("main:is", ns)
-                    val = ""
-                    if ctype == "s" and v_el is not None and v_el.text is not None:
-                        val = shared[int(v_el.text)]
-                    elif ctype == "inlineStr" and is_el is not None:
-                        val = "".join(t.text or "" for t in is_el.findall(".//main:t", ns))
-                    elif v_el is not None and v_el.text is not None:
-                        val = v_el.text
-                    if val != "":
-                        row_dict[col_letters] = val.strip()
-                if row_dict:
-                    rows.append(row_dict)
-            return rows, detected_currency
+            rels_tree = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+            rid_to_target = {}
+            for rel in rels_tree.findall("rel:Relationship", rel_ns):
+                rid = rel.attrib.get("Id")
+                target = rel.attrib.get("Target", "").lstrip("/")
+                if not target.startswith("xl/"):
+                    target = f"xl/{target}"
+                rid_to_target[rid] = target
 
-    # Case 2: Legacy BIFF .xls (requires xlrd if ever encountered)
+            wb_tree = ET.fromstring(z.read("xl/workbook.xml"))
+            sheets_dict = {}
+            for sh in wb_tree.findall(".//main:sheet", ns):
+                sh_name = sh.attrib.get("name", "Sheet1")
+                rid = sh.attrib.get(f"{{{ns['r']}}}id")
+                target = rid_to_target.get(rid)
+                if not target or target not in z.namelist():
+                    continue
+                ws = ET.fromstring(z.read(target))
+                rows = []
+                for row_el in ws.findall(".//main:row", ns):
+                    row_dict = {}
+                    for c in row_el.findall("main:c", ns):
+                        ref = c.attrib.get("r", "")
+                        col_letters = "".join(ch for ch in ref if ch.isalpha())
+                        ctype = c.attrib.get("t")
+                        v_el = c.find("main:v", ns)
+                        is_el = c.find("main:is", ns)
+                        val = ""
+                        if ctype == "s" and v_el is not None and v_el.text is not None:
+                            val = shared[int(v_el.text)]
+                        elif ctype == "inlineStr" and is_el is not None:
+                            val = "".join(t.text or "" for t in is_el.findall(".//main:t", ns))
+                        elif v_el is not None and v_el.text is not None:
+                            val = v_el.text
+                        if val != "":
+                            row_dict[col_letters] = val.strip()
+                    if row_dict:
+                        rows.append(row_dict)
+                sheets_dict[sh_name] = rows
+            return sheets_dict, detected_currency
+
     try:
         import xlrd  # type: ignore
     except ImportError:
         raise RuntimeError(
-            f"{excel_path} is a legacy binary .xls file. Install 'xlrd' (`pip install xlrd`) or save as .xlsx."
+            f"'{excel_path}' is an old binary .xls file. Please save it as .xlsx in Excel or install xlrd (`pip install xlrd`)."
         )
     wb = xlrd.open_workbook(excel_path)
-    sh = wb.sheet_by_index(0)
-    rows = []
-    for r in range(sh.nrows):
-        row_dict = {}
-        for c in range(sh.ncols):
-            v = sh.cell_value(r, c)
-            if v != "" and v is not None:
-                col_letter = chr(ord("A") + c) if c < 26 else f"A{chr(ord('A') + c - 26)}"
-                row_dict[col_letter] = str(v).strip()
-        if row_dict:
-            rows.append(row_dict)
-    return rows, "USD"
+    sheets_dict = {}
+    for sh in wb.sheets():
+        rows = []
+        for r in range(sh.nrows):
+            row_dict = {}
+            for c in range(sh.ncols):
+                v = sh.cell_value(r, c)
+                if v != "" and v is not None:
+                    col_letter = chr(ord("A") + c) if c < 26 else f"A{chr(ord('A') + c - 26)}"
+                    row_dict[col_letter] = str(v).strip()
+            if row_dict:
+                rows.append(row_dict)
+        sheets_dict[sh.name] = rows
+    return sheets_dict, "USD"
 
 
-def parse_sales_register(excel_path: str):
-    """Parse Tally Sales Register into exporter info + list of invoice dicts."""
-    rows, detected_currency = read_excel_rows(excel_path)
+def normalize_key(k: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", k.strip().lower()).strip("_")
+
+
+def parse_excel_for_edf(excel_path: str):
+    """Parse both `EDF Details` (if present) and `Sales Register` (with optional mapping columns)."""
+    sheets_dict, detected_currency = read_excel_workbook(excel_path)
+
+    # 1. Read EDF Details sheet if present
+    edf_meta = {}
+    for sname, srows in sheets_dict.items():
+        if "edf" in sname.lower() or "detail" in sname.lower() or "config" in sname.lower():
+            for r in srows:
+                k = r.get("A", "").strip()
+                v = r.get("B", "").strip()
+                if not k or k.lower() in ("edf field", "field") or "mapping details" in k.lower():
+                    continue
+                edf_meta[normalize_key(k)] = v
+
+    # 2. Locate Sales Register sheet
+    sales_rows = None
+    for sname, srows in sheets_dict.items():
+        if "sales" in sname.lower() or "register" in sname.lower() or "invoice" in sname.lower():
+            sales_rows = srows
+            break
+    if sales_rows is None:
+        sales_rows = next(iter(sheets_dict.values()))
 
     header_lines = []
     col_map = {}
     header_idx = None
 
-    for idx, r in enumerate(rows):
-        vals_lower = {k: v.lower() for k, v in r.items()}
-        if "date" in vals_lower.values() and "particulars" in vals_lower.values():
+    for idx, r in enumerate(sales_rows):
+        vals_lower = {k: v.strip().lower() for k, v in r.items()}
+        if ("date" in vals_lower.values() and "particulars" in vals_lower.values()) or (
+            "buyer" in " ".join(vals_lower.values()) and "voucher" in " ".join(vals_lower.values())
+        ):
             header_idx = idx
             for col, text in r.items():
-                tl = text.lower()
+                tl = text.strip().lower()
                 if tl == "date":
                     col_map["date"] = col
-                elif tl == "particulars":
+                elif tl in ("particulars", "service recipient name", "client name", "buyer"):
                     col_map["buyer"] = col
                 elif "address" in tl:
                     col_map["address"] = col
@@ -309,67 +366,153 @@ def parse_sales_register(excel_path: str):
                     col_map["gross_total"] = col
                 elif "export" in tl or "income" in tl:
                     col_map["export_val"] = col
+                elif tl == "country":
+                    col_map["country"] = col
+                elif tl == "currency":
+                    col_map["currency"] = col
+                elif "realisable" in tl or "realizable" in tl or "net value" in tl:
+                    col_map["net_val"] = col
+                elif "contract" in tl:
+                    col_map["contract"] = col
+                elif "description" in tl:
+                    col_map["desc"] = col
+                elif "sac" in tl:
+                    col_map["sac"] = col
+                elif "remark" in tl:
+                    col_map["remarks"] = col
             break
         elif "A" in r:
             header_lines.append(r["A"])
 
     if header_idx is None:
-        raise ValueError("Could not locate Tally Sales Register table header ('Date', 'Particulars', ...).")
+        raise ValueError(
+            "Could not find invoice table header row ('Date', 'Particulars', ...) in the Excel file."
+        )
 
-    # Extract company name, address, CIN from top lines
-    exporter_name = header_lines[0] if header_lines else "Erudite Works Private Limited"
-    exporter_cin = ""
+    sheet_exporter_name = header_lines[0] if header_lines else "Erudite Works Private Limited"
+    sheet_exporter_cin = ""
     addr_parts = []
     for line in header_lines[1:]:
         low = line.lower()
         if "sales register" in low or re.search(r"\d{1,2}-[a-z]{3}-\d{2,4}\s+to\s+", low):
             continue
         if low.startswith("cin:") or low.startswith("cin "):
-            exporter_cin = line
+            sheet_exporter_cin = line
         else:
             addr_parts.append(line)
-    exporter_address = ", ".join(p.strip().rstrip(",") for p in addr_parts if p.strip())
+    sheet_exporter_addr = ", ".join(p.strip().rstrip(",") for p in addr_parts if p.strip())
 
-    invoices = []
+    default_currency = edf_meta.get("invoice_currency") or detected_currency or "USD"
+    default_sac = edf_meta.get("sac_code") or "998313"
+    default_row_desc = "Programming Services"
+
     amt_col = col_map.get("export_val") or col_map.get("gross_total")
+    invoices = []
 
-    for r in rows[header_idx + 1 :]:
+    for r in sales_rows[header_idx + 1 :]:
         buyer = r.get(col_map.get("buyer", "B"), "").strip()
-        if not buyer or buyer.lower() == "grand total":
+        if not buyer or buyer.lower() in ("grand total", "total"):
             continue
+
         raw_date = r.get(col_map.get("date", "A"), "")
         raw_addr = r.get(col_map.get("address", "C"), "")
         inv_no = r.get(col_map.get("inv_no", "E"), "")
         if inv_no.endswith(".0"):
             inv_no = inv_no[:-2]
-        raw_amt = r.get(amt_col, "0").replace(",", "")
-        amt = Decimal(raw_amt)
+
+        amt = parse_decimal_safe(r.get(amt_col, "0")) or Decimal("0.00")
         cleaned_addr = clean_address(raw_addr)
-        country = infer_country(cleaned_addr, buyer)
+
+        row_country = r.get(col_map.get("country", ""), "").strip() if "country" in col_map else ""
+        if not row_country:
+            row_country = infer_country(cleaned_addr, buyer)
+
+        row_curr = r.get(col_map.get("currency", ""), "").strip() if "currency" in col_map else ""
+        if not row_curr:
+            row_curr = default_currency
+
+        raw_net = r.get(col_map.get("net_val", ""), "").strip() if "net_val" in col_map else ""
+        net_dec = parse_decimal_safe(raw_net)
+        net_val_amt = net_dec if net_dec is not None else amt
+
+        row_contract = r.get(col_map.get("contract", ""), "").strip() if "contract" in col_map else ""
+        row_desc = r.get(col_map.get("desc", ""), "").strip() if "desc" in col_map else ""
+        if not row_desc:
+            row_desc = default_row_desc
+
+        row_sac = r.get(col_map.get("sac", ""), "").strip() if "sac" in col_map else ""
+        if row_sac.endswith(".0"):
+            row_sac = row_sac[:-2]
+        if not row_sac:
+            row_sac = default_sac
+
+        row_remarks = r.get(col_map.get("remarks", ""), "").strip() if "remarks" in col_map else ""
 
         invoices.append(
             {
                 "buyer": buyer,
                 "address": cleaned_addr,
-                "country": country,
+                "country": row_country,
                 "inv_no": inv_no,
                 "inv_date": excel_serial_to_date_str(raw_date),
-                "currency": detected_currency,
+                "currency": row_curr,
                 "amount": amt,
+                "net_amount": net_val_amt,
+                "contract": row_contract,
+                "desc": row_desc,
+                "sac": row_sac,
+                "remarks": row_remarks,
             }
         )
 
+    gstin = edf_meta.get("gstin") or "24AAECE6208R1ZB"
+    pan = edf_meta.get("pan") or (gstin[2:12] if len(gstin) >= 12 else "AAECE6208R")
+    iec = edf_meta.get("ie_code") or pan
+
+    total_inr = parse_decimal_safe(edf_meta.get("total_inr_value"))
+    fx_rate = parse_decimal_safe(edf_meta.get("exchange_rate_optional"))
+
     return {
-        "exporter_name": exporter_name,
-        "exporter_address": exporter_address,
-        "exporter_cin": exporter_cin,
-        "currency": detected_currency,
+        "exporter_name": edf_meta.get("exporter_name") or sheet_exporter_name,
+        "exporter_address": edf_meta.get("exporter_address") or sheet_exporter_addr,
+        "exporter_cin": edf_meta.get("exporter_cin") if "exporter_cin" in edf_meta else sheet_exporter_cin,
+        "type_of_export": edf_meta.get("type_of_export") or "Service",
+        "form_no": edf_meta.get("form_no", ""),
+        "shipping_bill": edf_meta.get("shipping_bill_no_date", ""),
+        "mode_of_transport": edf_meta.get("mode_of_transport_delivery") or "Internet",
+        "category_of_exporter": edf_meta.get("category_of_exporter") or "others",
+        "category_spec": edf_meta.get("category_specification") or "DTA Unit (Service Exporter)",
+        "ad_code": edf_meta.get("ad_code", ""),
+        "iec": iec,
+        "gstin": gstin,
+        "pan": pan,
+        "bank_name": edf_meta.get("ad_bank_name") or "ICICI Bank Limited",
+        "bank_branch": edf_meta.get("ad_bank_branch_address") or "Vapi Branch, Gujarat",
+        "account_no": edf_meta.get("bank_account_no") or "341805000082",
+        "ifsc": edf_meta.get("ifsc_code") or "ICIC0000179",
+        "mode_of_realisation": edf_meta.get("mode_of_realisation") or "Others",
+        "consignee": edf_meta.get("consignee_name_address", ""),
+        "port_of_loading": edf_meta.get("port_of_loading", ""),
+        "third_party": edf_meta.get("third_party_name_address", ""),
+        "third_party_rel": edf_meta.get("relationship_with_third_party", ""),
+        "country_dest": edf_meta.get("country_of_final_destination", ""),
+        "port_of_discharge": edf_meta.get("port_of_discharge", ""),
+        "ad_lc_bg": edf_meta.get("name_of_ad_code_lc_bg", ""),
+        "leo_date": edf_meta.get("date_of_let_export_order_leo", ""),
+        "service_desc": edf_meta.get("description_of_goods_services")
+        or "Information Technology (IT) Consulting & Programming Services",
+        "sac_code": default_sac,
+        "currency": default_currency,
+        "total_inr": total_inr,
+        "fx_rate": fx_rate,
+        "realisation_date": edf_meta.get("realisation_due_date_section_4", ""),
+        "sign_date": edf_meta.get("declaration_signing_date", ""),
         "invoices": invoices,
     }
 
 
 # ---------------------------------------------------------------------------
-# 4. WordprocessingML XML Helpers (Zero External Dependencies)
+# 4. WordprocessingML XML Helpers
 # ---------------------------------------------------------------------------
 
 def make_run(text, bold=False, strike=False, italic=False, sz="18", font="Arial"):
@@ -466,45 +609,29 @@ def update_row_widths(tr, grid):
 # 5. Populate EDF.docx Template
 # ---------------------------------------------------------------------------
 
-def generate_edf_docx(
-    template_path: str,
-    output_path: str,
-    data: dict,
-    gstin: str,
-    pan: str,
-    iec: str,
-    bank_name: str,
-    bank_branch: str,
-    account_no: str,
-    ifsc: str,
-    ad_code: str,
-    sac_code: str,
-    service_desc: str,
-    row_service_desc: str,
-    total_inr: Decimal = None,
-    form_no: str = "",
-    sign_date: str = "",
-    realisation_date: str = "",
-):
+def generate_edf_docx(template_path: str, output_path: str, data: dict):
     invoices = data["invoices"]
     if not invoices:
         raise ValueError("No export invoices found in the Excel file.")
 
     currency = data["currency"]
     total_fc = sum((inv["amount"] for inv in invoices), Decimal("0.00"))
+    total_net_fc = sum((inv["net_amount"] for inv in invoices), Decimal("0.00"))
 
-    # Deduplicate destination countries preserving order
-    countries = []
-    for inv in invoices:
-        if inv["country"] and inv["country"] not in countries:
-            countries.append(inv["country"])
-    countries_str = (
-        ", ".join(countries[:-1]) + f" & {countries[-1]}"
-        if len(countries) > 1
-        else (countries[0] if countries else "")
-    )
-    if countries_str:
-        countries_str += " (Refer Section 2B)"
+    total_inr = data.get("total_inr")
+    if total_inr is None and data.get("fx_rate") is not None:
+        total_inr = (total_fc * data["fx_rate"]).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    countries_str = data.get("country_dest", "").strip()
+    if not countries_str:
+        countries = []
+        for inv in invoices:
+            if inv["country"] and inv["country"] not in countries:
+                countries.append(inv["country"])
+        if len(countries) > 1:
+            countries_str = ", ".join(countries[:-1]) + f" & {countries[-1]} (Refer Section 2B)"
+        elif len(countries) == 1:
+            countries_str = countries[0]
 
     with zipfile.ZipFile(template_path, "r") as zin:
         doc_xml = zin.read("word/document.xml")
@@ -518,6 +645,7 @@ def generate_edf_docx(
     t0_rows = t0.findall(f"{W}tr")
 
     # Row 1: Type of export | Form No
+    is_goods = data["type_of_export"].strip().lower().startswith("good")
     r1_c = t0_rows[1].findall(f"{W}tc")
     set_cell_paragraphs(
         r1_c[0],
@@ -525,58 +653,55 @@ def generate_edf_docx(
             make_p(
                 [
                     {"text": "Type of export : ", "bold": True, "sz": "19"},
-                    {"text": "Goods", "strike": True, "sz": "19"},
+                    {"text": "Goods", "bold": is_goods, "strike": not is_goods, "sz": "19"},
                     {"text": " / ", "sz": "19"},
-                    {"text": "Service", "bold": True, "sz": "19"},
+                    {"text": "Service", "bold": not is_goods, "strike": is_goods, "sz": "19"},
                 ],
                 left="107",
             )
         ],
     )
     form_runs = [{"text": "Form No:", "bold": True, "sz": "19"}]
-    if form_no:
-        form_runs.append({"text": f" {form_no}", "sz": "19"})
+    if data["form_no"]:
+        form_runs.append({"text": f" {data['form_no']}", "sz": "19"})
     set_cell_paragraphs(r1_c[1], [make_p(form_runs, left="105")])
 
-    # Row 2: Shipping Bill (blank) | Mode of Transport ([✓] Internet)
+    # Row 2: Shipping Bill | Mode of Transport
     r2_c = t0_rows[2].findall(f"{W}tc")
-    set_cell_paragraphs(
-        r2_c[0], [make_p([{"text": "Shipping Bill No. & Date:", "bold": True, "sz": "18"}], left="107")]
-    )
-    set_cell_paragraphs(
-        r2_c[1],
-        [
-            make_p(
-                [
-                    {"text": "Mode of Transport/Delivery: ", "bold": True, "sz": "18"},
-                    {"text": "[ ] Air  [ ] Land  [ ] Sea  [ ] Post/Couriers  ", "sz": "18"},
-                    {"text": "[✓] Internet", "bold": True, "sz": "18"},
-                    {"text": "  [ ] others", "sz": "18"},
-                ],
-                left="105",
-            )
-        ],
-    )
+    sb_runs = [{"text": "Shipping Bill No. & Date:", "bold": True, "sz": "18"}]
+    if data["shipping_bill"]:
+        sb_runs.append({"text": f" {data['shipping_bill']}", "sz": "18"})
+    set_cell_paragraphs(r2_c[0], [make_p(sb_runs, left="107")])
+
+    mode_sel = data["mode_of_transport"].strip().lower()
+    modes = ["Air", "Land", "Sea", "Post/Couriers", "Internet", "others"]
+    mode_runs = [{"text": "Mode of Transport/Delivery: ", "bold": True, "sz": "18"}]
+    for idx_m, m_label in enumerate(modes):
+        checked = m_label.lower() == mode_sel or (m_label == "Internet" and "internet" in mode_sel)
+        prefix = "  " if idx_m > 0 else ""
+        box = f"{prefix}[✓] {m_label}" if checked else f"{prefix}[ ] {m_label}"
+        mode_runs.append({"text": box, "bold": checked, "sz": "18"})
+    set_cell_paragraphs(r2_c[1], [make_p(mode_runs, left="105")])
 
     # Row 3: Category of Exporter | AD Code
     r3_c = t0_rows[3].findall(f"{W}tc")
-    set_cell_paragraphs(
-        r3_c[0],
-        [
-            make_p(
-                [
-                    {"text": "Category of Exporter: ", "bold": True, "sz": "18"},
-                    {"text": "[ ] Custom (DTA units)  [ ] SEZ  [ ] 100% EOU  [ ] Warehouse export  ", "sz": "18"},
-                    {"text": "[✓] others (Specify): ", "bold": True, "sz": "18"},
-                    {"text": "DTA Unit (Service Exporter)", "bold": True, "sz": "18"},
-                ],
-                left="107",
-            )
-        ],
-    )
+    cat_sel = data["category_of_exporter"].strip().lower()
+    cats = ["Custom (DTA units)", "SEZ", "100% EOU", "Warehouse export", "others"]
+    cat_runs = [{"text": "Category of Exporter: ", "bold": True, "sz": "18"}]
+    for idx_c, c_label in enumerate(cats):
+        checked = c_label.lower() == cat_sel or (c_label == "others" and "other" in cat_sel)
+        prefix = "  " if idx_c > 0 else ""
+        if c_label == "others":
+            spec = f": {data['category_spec']}" if (checked and data["category_spec"]) else " (Specify)......."
+            box = f"{prefix}[✓] others (Specify){spec}" if checked else f"{prefix}[ ] others{spec}"
+        else:
+            box = f"{prefix}[✓] {c_label}" if checked else f"{prefix}[ ] {c_label}"
+        cat_runs.append({"text": box, "bold": checked, "sz": "18"})
+    set_cell_paragraphs(r3_c[0], [make_p(cat_runs, left="107")])
+
     ad_runs = [{"text": "AD code:", "bold": True, "sz": "18"}]
-    if ad_code:
-        ad_runs.append({"text": f" {ad_code}", "sz": "18"})
+    if data["ad_code"]:
+        ad_runs.append({"text": f" {data['ad_code']}", "sz": "18"})
     set_cell_paragraphs(r3_c[1], [make_p(ad_runs, left="105")])
 
     # Row 4: IEC, GSTIN, PAN | AD Name & Address
@@ -584,25 +709,25 @@ def generate_edf_docx(
     set_cell_paragraphs(
         r4_c[0],
         [
-            make_p([{"text": "IE Code: ", "bold": True, "sz": "18"}, {"text": iec, "sz": "18"}], left="107"),
-            make_p([{"text": "GSTIN: ", "bold": True, "sz": "18"}, {"text": gstin, "sz": "18"}], left="107"),
-            make_p([{"text": "PAN: ", "bold": True, "sz": "18"}, {"text": pan, "sz": "18"}], left="107"),
+            make_p([{"text": "IE Code: ", "bold": True, "sz": "18"}, {"text": data["iec"], "sz": "18"}], left="107"),
+            make_p([{"text": "GSTIN: ", "bold": True, "sz": "18"}, {"text": data["gstin"], "sz": "18"}], left="107"),
+            make_p([{"text": "PAN: ", "bold": True, "sz": "18"}, {"text": data["pan"], "sz": "18"}], left="107"),
         ],
     )
-    ad_lines = [
-        make_p([{"text": "AD Name & Address:", "bold": True, "sz": "18"}], left="105"),
-        make_p([{"text": f"{bank_name}, {bank_branch}", "sz": "18"}], left="105"),
-    ]
-    if account_no or ifsc:
+    ad_lines = [make_p([{"text": "AD Name & Address:", "bold": True, "sz": "18"}], left="105")]
+    bank_line = ", ".join(p for p in [data["bank_name"], data["bank_branch"]] if p)
+    if bank_line:
+        ad_lines.append(make_p([{"text": bank_line, "sz": "18"}], left="105"))
+    if data["account_no"] or data["ifsc"]:
         parts = []
-        if account_no:
-            parts.append(f"A/c No.: {account_no}")
-        if ifsc:
-            parts.append(f"IFSC: {ifsc}")
+        if data["account_no"]:
+            parts.append(f"A/c No.: {data['account_no']}")
+        if data["ifsc"]:
+            parts.append(f"IFSC: {data['ifsc']}")
         ad_lines.append(make_p([{"text": "  |  ".join(parts), "sz": "18"}], left="105"))
     set_cell_paragraphs(r4_c[1], ad_lines)
 
-    # Row 5: Exporters Name & Address | Mode of Realisation
+    # Row 5: Exporter Name & Address | Mode of Realisation
     r5_c = t0_rows[5].findall(f"{W}tc")
     exp_lines = [
         make_p([{"text": "Exporters Name & Address:", "bold": True, "sz": "18"}], left="107"),
@@ -614,19 +739,25 @@ def generate_edf_docx(
         exp_lines.append(make_p([{"text": data["exporter_cin"], "sz": "17"}], left="107"))
     set_cell_paragraphs(r5_c[0], exp_lines)
 
+    real_sel = data["mode_of_realisation"].strip().lower()
+    is_lc = real_sel in ("l/c", "lc")
+    is_bg = real_sel == "bg"
+    is_oth = not (is_lc or is_bg)
     set_cell_paragraphs(
         r5_c[1],
         [
             make_p(
                 [
                     {"text": "Mode of Realisation: ", "bold": True, "sz": "18"},
-                    {"text": "[ ] L/C   [ ] BG", "sz": "18"},
+                    {"text": "[✓] L/C" if is_lc else "[ ] L/C", "bold": is_lc, "sz": "18"},
+                    {"text": "   ", "sz": "18"},
+                    {"text": "[✓] BG" if is_bg else "[ ] BG", "bold": is_bg, "sz": "18"},
                 ],
                 left="105",
             ),
             make_p(
                 [
-                    {"text": "[✓] Others", "bold": True, "sz": "18"},
+                    {"text": "[✓] Others" if is_oth else "[ ] Others", "bold": is_oth, "sz": "18"},
                     {
                         "text": " (advance payment, etc. including transfer/remittance to bank a/c maintained overseas)",
                         "sz": "17",
@@ -637,9 +768,9 @@ def generate_edf_docx(
         ],
     )
 
-    # Row 6: Consignee | Port of Loading (blank)
+    # Row 6: Consignee | Port of Loading
     r6_c = t0_rows[6].findall(f"{W}tc")
-    consignee_text = (
+    consignee_text = data["consignee"] or (
         f"{invoices[0]['buyer']}, {invoices[0]['address']}"
         if len(invoices) == 1
         else "Multiple Recipients (Refer Section 2B)"
@@ -651,50 +782,50 @@ def generate_edf_docx(
             make_p([{"text": consignee_text, "sz": "18"}], left="107"),
         ],
     )
-    set_cell_paragraphs(
-        r6_c[1],
-        [make_p([{"text": "Port of Loading / Source Port in case of SEZ :", "bold": True, "sz": "18"}], left="105")],
-    )
+    pol_runs = [{"text": "Port of Loading / Source Port in case of SEZ :", "bold": True, "sz": "18"}]
+    if data["port_of_loading"]:
+        pol_runs.append({"text": f" {data['port_of_loading']}", "sz": "18"})
+    set_cell_paragraphs(r6_c[1], [make_p(pol_runs, left="105")])
 
-    # Row 7: Third Party (blank) | Country | Port of Discharge (blank)
+    # Row 7: Third Party | Country | Port of Discharge
     r7_c = t0_rows[7].findall(f"{W}tc")
-    set_cell_paragraphs(
-        r7_c[0],
-        [
-            make_p(
-                [{"text": "Third Party name & Address (In case of third Party Payments for Exports)", "bold": True, "sz": "17"}],
-                left="107",
-            ),
-            make_p([{"text": "Relationship between Exporter & Third Party:", "bold": True, "sz": "17"}], left="107"),
-        ],
-    )
-    set_cell_paragraphs(
-        r7_c[1],
-        [
-            make_p([{"text": "Country of Final Destination:", "bold": True, "sz": "18"}], left="105"),
-            make_p([{"text": countries_str, "sz": "17"}], left="105"),
-        ],
-    )
-    set_cell_paragraphs(r7_c[2], [make_p([{"text": "Port of Discharge:", "bold": True, "sz": "18"}], left="105")])
+    tp_p1 = [{"text": "Third Party name & Address (In case of third Party Payments for Exports)", "bold": True, "sz": "17"}]
+    if data["third_party"]:
+        tp_p1.append({"text": f": {data['third_party']}", "sz": "17"})
+    tp_p2 = [{"text": "Relationship between Exporter & Third Party:", "bold": True, "sz": "17"}]
+    if data["third_party_rel"]:
+        tp_p2.append({"text": f" {data['third_party_rel']}", "sz": "17"})
+    set_cell_paragraphs(r7_c[0], [make_p(tp_p1, left="107"), make_p(tp_p2, left="107")])
 
-    # Row 8: Name of AD (LC/BG) | LEO (both blank)
+    c_dest_ps = [make_p([{"text": "Country of Final Destination:", "bold": True, "sz": "18"}], left="105")]
+    if countries_str:
+        c_dest_ps.append(make_p([{"text": countries_str, "sz": "17"}], left="105"))
+    set_cell_paragraphs(r7_c[1], c_dest_ps)
+
+    pod_ps = [make_p([{"text": "Port of Discharge:", "bold": True, "sz": "18"}], left="105")]
+    if data["port_of_discharge"]:
+        pod_ps.append(make_p([{"text": data["port_of_discharge"], "sz": "17"}], left="105"))
+    set_cell_paragraphs(r7_c[2], pod_ps)
+
+    # Row 8: Name of AD (LC/BG) | LEO Date
     r8_c = t0_rows[8].findall(f"{W}tc")
-    set_cell_paragraphs(
-        r8_c[0], [make_p([{"text": "Name of the AD and AD code, in case of LC/BG", "bold": True, "sz": "18"}], left="107")]
-    )
-    set_cell_paragraphs(
-        r8_c[1], [make_p([{"text": "Date of Let Export order (LEO):", "bold": True, "sz": "18"}], left="105")]
-    )
+    lc_runs = [{"text": "Name of the AD and AD code, in case of LC/BG", "bold": True, "sz": "18"}]
+    if data["ad_lc_bg"]:
+        lc_runs.append({"text": f": {data['ad_lc_bg']}", "sz": "18"})
+    set_cell_paragraphs(r8_c[0], [make_p(lc_runs, left="107")])
+
+    leo_runs = [{"text": "Date of Let Export order (LEO):", "bold": True, "sz": "18"}]
+    if data["leo_date"]:
+        leo_runs.append({"text": f" {data['leo_date']}", "sz": "18"})
+    set_cell_paragraphs(r8_c[1], [make_p(leo_runs, left="105")])
 
     # Row 9: Description of Goods/Services
     r9_c = t0_rows[9].findall(f"{W}tc")
     set_cell_paragraphs(
         r9_c[0], [make_p([{"text": "Description of Goods/Services:", "bold": True, "sz": "18"}], left="107")]
     )
-    set_cell_paragraphs(
-        r9_c[1],
-        [make_p([{"text": f"{service_desc} (SAC: {sac_code})", "bold": True, "sz": "18"}], left="105")],
-    )
+    desc_label = f"{data['service_desc']} (SAC: {data['sac_code']})" if data["sac_code"] else data["service_desc"]
+    set_cell_paragraphs(r9_c[1], [make_p([{"text": desc_label, "bold": True, "sz": "18"}], left="105")])
 
     # Row 10: Total FOB/Services value in words (INR)
     r10_c = t0_rows[10].findall(f"{W}tc")
@@ -727,7 +858,6 @@ def generate_edf_docx(
 
     t1_rows = t1.findall(f"{W}tr")
 
-    # Clean up Table 2B headers
     r2_t1 = t1_rows[2].findall(f"{W}tc")
     for ci, htxt in [
         (0, "S. No."),
@@ -762,6 +892,7 @@ def generate_edf_docx(
         set_row_min_height(tr_new, 420)
         cells = tr_new.findall(f"{W}tc")
         amt_str = format_standard_number(inv["amount"])
+        net_str = format_standard_number(inv["net_amount"])
 
         set_cell_paragraphs(cells[0], [make_p([{"text": str(idx), "sz": "16"}], left="20", right="20", align="center")], valign="center")
         buyer_ps = [make_p([{"text": inv["buyer"], "bold": True, "sz": "16"}], left="40", right="30", space_before="20", space_after="10")]
@@ -773,11 +904,11 @@ def generate_edf_docx(
         set_cell_paragraphs(cells[4], [make_p([{"text": inv["inv_date"], "sz": "15"}], left="20", right="20", align="center")], valign="center")
         set_cell_paragraphs(cells[5], [make_p([{"text": inv["currency"], "sz": "16"}], left="20", right="20", align="center")], valign="center")
         set_cell_paragraphs(cells[6], [make_p([{"text": amt_str, "sz": "16"}], left="20", right="30", align="right")], valign="center")
-        set_cell_paragraphs(cells[7], [make_p([{"text": f"{inv['currency']} {amt_str}", "sz": "16"}], left="20", right="30", align="right")], valign="center")
-        set_cell_paragraphs(cells[8], [make_p([{"text": "", "sz": "15"}], left="30", right="20", align="center")], valign="center")
-        set_cell_paragraphs(cells[9], [make_p([{"text": row_service_desc, "sz": "15"}], left="30", right="20")], valign="center")
-        set_cell_paragraphs(cells[10], [make_p([{"text": sac_code, "sz": "16"}], left="20", right="20", align="center")], valign="center")
-        set_cell_paragraphs(cells[11], [make_p([{"text": "", "sz": "16"}], left="20", right="20", align="center")], valign="center")
+        set_cell_paragraphs(cells[7], [make_p([{"text": f"{inv['currency']} {net_str}", "sz": "16"}], left="20", right="30", align="right")], valign="center")
+        set_cell_paragraphs(cells[8], [make_p([{"text": inv["contract"], "sz": "15"}], left="30", right="20", align="center")], valign="center")
+        set_cell_paragraphs(cells[9], [make_p([{"text": inv["desc"], "sz": "15"}], left="30", right="20")], valign="center")
+        set_cell_paragraphs(cells[10], [make_p([{"text": inv["sac"], "sz": "16"}], left="20", right="20", align="center")], valign="center")
+        set_cell_paragraphs(cells[11], [make_p([{"text": inv["remarks"], "sz": "16"}], left="20", right="20", align="center")], valign="center")
         t1.insert(insert_pos + idx - 1, tr_new)
 
     # Total row
@@ -785,6 +916,7 @@ def generate_edf_docx(
     set_row_min_height(tr_tot, 420)
     tot_c = tr_tot.findall(f"{W}tc")
     tot_fc_str = format_standard_number(total_fc)
+    tot_net_str = format_standard_number(total_net_fc)
     inr_summary = f"INR {format_indian_number(total_inr)}" if total_inr is not None else ""
 
     set_cell_paragraphs(tot_c[0], [make_p([{"text": "", "sz": "16"}], left="20", right="20")], valign="center")
@@ -794,10 +926,10 @@ def generate_edf_docx(
     set_cell_paragraphs(tot_c[4], [make_p([{"text": "", "sz": "15"}], left="20", right="20", align="center")], valign="center")
     set_cell_paragraphs(tot_c[5], [make_p([{"text": currency, "bold": True, "sz": "16"}], left="20", right="20", align="center")], valign="center")
     set_cell_paragraphs(tot_c[6], [make_p([{"text": tot_fc_str, "bold": True, "sz": "16"}], left="20", right="30", align="right")], valign="center")
-    set_cell_paragraphs(tot_c[7], [make_p([{"text": f"{currency} {tot_fc_str}", "bold": True, "sz": "16"}], left="20", right="30", align="right")], valign="center")
+    set_cell_paragraphs(tot_c[7], [make_p([{"text": f"{currency} {tot_net_str}", "bold": True, "sz": "16"}], left="20", right="30", align="right")], valign="center")
     set_cell_paragraphs(tot_c[8], [make_p([{"text": "", "sz": "16"}], left="20", right="20", align="center")], valign="center")
     set_cell_paragraphs(tot_c[9], [make_p([{"text": inr_summary, "bold": True, "sz": "15"}], left="30", right="20")], valign="center")
-    set_cell_paragraphs(tot_c[10], [make_p([{"text": sac_code, "bold": True, "sz": "16"}], left="20", right="20", align="center")], valign="center")
+    set_cell_paragraphs(tot_c[10], [make_p([{"text": data["sac_code"], "bold": True, "sz": "16"}], left="20", right="20", align="center")], valign="center")
     set_cell_paragraphs(tot_c[11], [make_p([{"text": "", "sz": "16"}], left="20", right="20", align="center")], valign="center")
     t1.insert(insert_pos + len(invoices), tr_tot)
 
@@ -806,10 +938,10 @@ def generate_edf_docx(
         update_row_widths(tr, new_grid)
 
     # Section 4: Exporter's Declaration
-    realisation_display = realisation_date if realisation_date else "........................"
+    realisation_display = data["realisation_date"] if data["realisation_date"] else "........................"
     date_line = (
-        f"Date: {sign_date}" + (" " * 85) + "(Signature of Exporter)"
-        if sign_date
+        f"Date: {data['sign_date']}" + (" " * 85) + "(Signature of Exporter)"
+        if data["sign_date"]
         else "Date:                                                                                                     (Signature of Exporter)"
     )
 
@@ -904,83 +1036,330 @@ def generate_edf_docx(
         for name, content in all_files.items():
             zout.writestr(name, content)
 
-    return len(invoices), total_fc
+    return len(invoices), total_fc, total_inr
 
 
 # ---------------------------------------------------------------------------
-# 6. CLI Entrypoint
+# 6. Desktop GUI Window (Tkinter) + Interactive Console Menu Fallback
+# ---------------------------------------------------------------------------
+
+def launch_gui():
+    """Open a friendly desktop window with File Browse dialogs to generate EDF."""
+    import tkinter as tk
+    from tkinter import filedialog, messagebox
+
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    default_excel = ""
+    for candidate in ("ewpl.xlsx", "ewpl.xls"):
+        p = os.path.join(script_dir, candidate)
+        if os.path.exists(p):
+            default_excel = p
+            break
+    default_template = os.path.join(script_dir, "EDF.docx")
+    if not os.path.exists(default_template):
+        default_template = ""
+    default_output = os.path.join(script_dir, "EDF_Filled.docx")
+
+    root = tk.Tk()
+    root.title("EDF Word Form Generator")
+    root.geometry("660x420")
+    root.resizable(False, False)
+
+    pad = {"padx": 12, "pady": 6}
+
+    header = tk.Label(
+        root,
+        text="RBI Export Declaration Form (EDF) Generator",
+        font=("Arial", 14, "bold"),
+        fg="#1F4E78",
+    )
+    header.pack(pady=(14, 4))
+
+    sub = tk.Label(
+        root,
+        text="Select your Excel file (with Sales Register & EDF Details) and generate the Word form",
+        font=("Arial", 9),
+        fg="#555555",
+    )
+    sub.pack(pady=(0, 10))
+
+    form = tk.Frame(root)
+    form.pack(fill="x", padx=18)
+
+    excel_var = tk.StringVar(value=default_excel)
+    tpl_var = tk.StringVar(value=default_template)
+    out_var = tk.StringVar(value=default_output)
+    inr_var = tk.StringVar(value="")
+    sac_var = tk.StringVar(value="")
+
+    def load_preview_from_excel(path):
+        if path and os.path.exists(path):
+            try:
+                parsed = parse_excel_for_edf(path)
+                inr_var.set(str(parsed["total_inr"]) if parsed.get("total_inr") is not None else "")
+                sac_var.set(parsed.get("sac_code", "998313"))
+                status_var.set(
+                    f"Loaded '{os.path.basename(path)}': {len(parsed['invoices'])} invoices found."
+                )
+            except Exception as exc:
+                status_var.set(f"Could not preview Excel: {exc}")
+
+    def browse_excel():
+        path = filedialog.askopenfilename(
+            title="Select Sales Register Excel File",
+            initialdir=script_dir,
+            filetypes=[("Excel Files", "*.xlsx *.xls"), ("All Files", "*.*")],
+        )
+        if path:
+            excel_var.set(path)
+            base_dir = os.path.dirname(path)
+            base_name = os.path.splitext(os.path.basename(path))[0]
+            out_var.set(os.path.join(base_dir, f"EDF_{base_name}.docx"))
+            load_preview_from_excel(path)
+
+    def browse_template():
+        path = filedialog.askopenfilename(
+            title="Select Blank EDF.docx Template",
+            initialdir=script_dir,
+            filetypes=[("Word Documents", "*.docx"), ("All Files", "*.*")],
+        )
+        if path:
+            tpl_var.set(path)
+
+    def browse_output():
+        path = filedialog.asksaveasfilename(
+            title="Save Filled EDF Word File As",
+            initialdir=script_dir,
+            initialfile=os.path.basename(out_var.get() or "EDF_Filled.docx"),
+            defaultextension=".docx",
+            filetypes=[("Word Documents", "*.docx")],
+        )
+        if path:
+            out_var.set(path)
+
+    # Row 0: Excel
+    tk.Label(form, text="1. Excel File (.xlsx / .xls):", font=("Arial", 10, "bold"), anchor="w").grid(
+        row=0, column=0, sticky="w", **pad
+    )
+    tk.Entry(form, textvariable=excel_var, width=48).grid(row=0, column=1, **pad)
+    tk.Button(form, text="Browse...", width=10, command=browse_excel).grid(row=0, column=2, **pad)
+
+    # Row 1: Word Template
+    tk.Label(form, text="2. Blank EDF Template (.docx):", font=("Arial", 10, "bold"), anchor="w").grid(
+        row=1, column=0, sticky="w", **pad
+    )
+    tk.Entry(form, textvariable=tpl_var, width=48).grid(row=1, column=1, **pad)
+    tk.Button(form, text="Browse...", width=10, command=browse_template).grid(row=1, column=2, **pad)
+
+    # Row 2: Output Word File
+    tk.Label(form, text="3. Save Output Word As:", font=("Arial", 10, "bold"), anchor="w").grid(
+        row=2, column=0, sticky="w", **pad
+    )
+    tk.Entry(form, textvariable=out_var, width=48).grid(row=2, column=1, **pad)
+    tk.Button(form, text="Save As...", width=10, command=browse_output).grid(row=2, column=2, **pad)
+
+    # Row 3: Optional overrides (pre-filled from Excel EDF Details sheet)
+    tk.Label(form, text="Total INR Value (from Excel):", font=("Arial", 9), anchor="w").grid(
+        row=3, column=0, sticky="w", **pad
+    )
+    inr_frame = tk.Frame(form)
+    inr_frame.grid(row=3, column=1, columnspan=2, sticky="w", padx=12, pady=6)
+    tk.Entry(inr_frame, textvariable=inr_var, width=20).pack(side="left")
+    tk.Label(inr_frame, text="   SAC Code:", font=("Arial", 9)).pack(side="left")
+    tk.Entry(inr_frame, textvariable=sac_var, width=12).pack(side="left", padx=(6, 0))
+
+    status_var = tk.StringVar(value="Select your Excel file and click 'Generate EDF Word File'.")
+    status_lbl = tk.Label(root, textvariable=status_var, font=("Arial", 9), fg="#333333", wraplength=600)
+    status_lbl.pack(pady=(12, 8))
+
+    if default_excel:
+        load_preview_from_excel(default_excel)
+
+    def on_generate():
+        ex_path = excel_var.get().strip()
+        tp_path = tpl_var.get().strip()
+        op_path = out_var.get().strip()
+
+        if not ex_path or not os.path.exists(ex_path):
+            messagebox.showerror("Missing Excel File", "Please select a valid Excel (.xlsx / .xls) file.")
+            return
+        if not tp_path or not os.path.exists(tp_path):
+            messagebox.showerror("Missing Template", "Please select the blank EDF.docx template file.")
+            return
+        if not op_path:
+            messagebox.showerror("Missing Output Path", "Please choose where to save the generated Word file.")
+            return
+
+        try:
+            data = parse_excel_for_edf(ex_path)
+            if inr_var.get().strip():
+                override_inr = parse_decimal_safe(inr_var.get())
+                if override_inr is not None:
+                    data["total_inr"] = override_inr
+            if sac_var.get().strip():
+                data["sac_code"] = sac_var.get().strip()
+                for inv in data["invoices"]:
+                    if not inv["sac"]:
+                        inv["sac"] = data["sac_code"]
+
+            count, total_fc, total_inr = generate_edf_docx(tp_path, op_path, data)
+            inr_msg = (
+                f"\nTotal INR: Rs. {format_indian_number(total_inr)}\n({inr_to_words(total_inr)})"
+                if total_inr is not None
+                else ""
+            )
+            msg = (
+                f"EDF Word file generated successfully!\n\n"
+                f"Saved to:\n{op_path}\n\n"
+                f"Invoices: {count}\n"
+                f"Total ({data['currency']}): {data['currency']} {format_standard_number(total_fc)}"
+                f"{inr_msg}"
+            )
+            status_var.set(f"Success! Saved to {op_path}")
+            messagebox.showinfo("EDF Generated Successfully", msg)
+        except Exception as exc:
+            traceback.print_exc()
+            status_var.set(f"Error: {exc}")
+            messagebox.showerror("Error Generating EDF", str(exc))
+
+    btn = tk.Button(
+        root,
+        text="Generate EDF Word File",
+        font=("Arial", 11, "bold"),
+        bg="#1F4E78",
+        fg="white",
+        activebackground="#163A59",
+        activeforeground="white",
+        padx=22,
+        pady=8,
+        command=on_generate,
+    )
+    btn.pack(pady=8)
+
+    root.mainloop()
+
+
+def launch_console_menu():
+    """Interactive terminal menu when Tkinter/display is unavailable."""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    print("=" * 68)
+    print("       RBI EXPORT DECLARATION FORM (EDF) - EXCEL TO WORD MENU")
+    print("=" * 68)
+
+    excel_files = sorted(
+        f for f in os.listdir(script_dir) if f.lower().endswith((".xlsx", ".xls")) and not f.startswith("~$")
+    )
+
+    if excel_files:
+        print("\nExcel files found in current folder:")
+        for i, fname in enumerate(excel_files, start=1):
+            print(f"  [{i}] {fname}")
+        print("  [C] Enter a custom Excel file path")
+        choice = input(f"\nSelect Excel file [1-{len(excel_files)} or C] (default: 1): ").strip()
+        if not choice:
+            excel_path = os.path.join(script_dir, excel_files[0])
+        elif choice.isdigit() and 1 <= int(choice) <= len(excel_files):
+            excel_path = os.path.join(script_dir, excel_files[int(choice) - 1])
+        else:
+            excel_path = input("Enter full path to Excel file: ").strip().strip('"').strip("'")
+    else:
+        excel_path = input("\nEnter path to Excel file (.xlsx / .xls): ").strip().strip('"').strip("'")
+
+    if not os.path.exists(excel_path):
+        print(f"\n[ERROR] File not found: {excel_path}")
+        input("\nPress Enter to exit...")
+        return
+
+    default_tpl = os.path.join(script_dir, "EDF.docx")
+    tpl_in = input(f"Blank EDF Word template [{default_tpl}]: ").strip().strip('"').strip("'")
+    tpl_path = tpl_in if tpl_in else default_tpl
+
+    default_out = os.path.join(script_dir, "EDF_Filled.docx")
+    out_in = input(f"Output Word file name [{default_out}]: ").strip().strip('"').strip("'")
+    out_path = out_in if out_in else default_out
+
+    data = parse_excel_for_edf(excel_path)
+    cur_inr = str(data["total_inr"]) if data.get("total_inr") is not None else "blank"
+    inr_in = input(f"Total INR Value (from Excel: {cur_inr}) [Press Enter to keep]: ").strip()
+    if inr_in:
+        parsed_inr = parse_decimal_safe(inr_in)
+        if parsed_inr is not None:
+            data["total_inr"] = parsed_inr
+
+    count, total_fc, total_inr = generate_edf_docx(tpl_path, out_path, data)
+    print("\n" + "-" * 68)
+    print(f"SUCCESS! Generated '{out_path}'")
+    print(f"  Exporter    : {data['exporter_name']}")
+    print(f"  Invoices    : {count}")
+    print(f"  Total ({data['currency']}) : {data['currency']} {format_standard_number(total_fc)}")
+    if total_inr is not None:
+        print(f"  Total (INR) : INR {format_indian_number(total_inr)}")
+        print(f"  In Words    : {inr_to_words(total_inr)}")
+    print("-" * 68)
+    input("\nPress Enter to close...")
+
+
+# ---------------------------------------------------------------------------
+# 7. Entrypoint
 # ---------------------------------------------------------------------------
 
 def main():
+    # If run with no command-line arguments (e.g., double-clicked in Windows Explorer),
+    # launch the interactive GUI window (or console menu fallback) so it never flashes & closes!
+    if len(sys.argv) == 1:
+        try:
+            launch_gui()
+            return
+        except Exception:
+            # No display / Tkinter not installed -> use interactive terminal menu
+            try:
+                launch_console_menu()
+            except Exception as exc:
+                traceback.print_exc()
+                input(f"\nError: {exc}\nPress Enter to close...")
+            return
+
     parser = argparse.ArgumentParser(
-        description="Generate filled RBI Export Declaration Form (.docx) directly from Tally Sales Register Excel."
+        description="Generate filled RBI Export Declaration Form (.docx) from Excel."
     )
-    parser.add_argument("--excel", "-e", default="ewpl.xls", help="Input Tally Sales Register Excel file (default: ewpl.xls)")
+    parser.add_argument("--gui", action="store_true", help="Open the graphical file-picker window")
+    parser.add_argument("--menu", action="store_true", help="Open the interactive terminal file-selection menu")
+    parser.add_argument("--cli", action="store_true", help="Run non-interactively using CLI options")
+    parser.add_argument("--excel", "-e", default="ewpl.xls", help="Input Excel file (.xlsx / .xls)")
     parser.add_argument("--template", "-t", default="EDF.docx", help="Blank EDF Word template (default: EDF.docx)")
-    parser.add_argument("--output", "-o", default="EDF_Filled.docx", help="Output filled EDF Word file (default: EDF_Filled.docx)")
-    parser.add_argument("--total-inr", type=Decimal, default=None, help="Total INR export value (e.g. 4284812.89)")
-    parser.add_argument("--exchange-rate", type=Decimal, default=None, help="Optional FX rate to compute Total INR = Total FC * rate")
-    parser.add_argument("--sac", default="998313", help="SAC code for services (default: 998313)")
-    parser.add_argument(
-        "--service-desc",
-        default="Information Technology (IT) Consulting & Programming Services",
-        help="General service description in Section 1",
-    )
-    parser.add_argument(
-        "--row-desc",
-        default="Programming Services",
-        help="Short service description per row in Section 2B",
-    )
-    parser.add_argument("--gstin", default="24AAECE6208R1ZB", help="Company GSTIN (default: 24AAECE6208R1ZB)")
-    parser.add_argument("--pan", default=None, help="Company PAN (default: derived from GSTIN)")
-    parser.add_argument("--iec", default=None, help="Company IE Code (default: same as PAN)")
-    parser.add_argument("--bank-name", default="ICICI Bank Limited", help="Authorised Dealer Bank Name")
-    parser.add_argument("--bank-branch", default="Vapi Branch, Gujarat", help="AD Bank Branch & City/State")
-    parser.add_argument("--account-no", default="341805000082", help="Bank Account Number")
-    parser.add_argument("--ifsc", default="ICIC0000179", help="Bank IFSC Code")
-    parser.add_argument("--ad-code", default="", help="7-digit AD Code (kept blank if omitted)")
-    parser.add_argument("--form-no", default="", help="EDF Form Number (kept blank if omitted)")
-    parser.add_argument("--sign-date", default="", help="Declaration signing date (kept blank if omitted)")
-    parser.add_argument("--realisation-date", default="", help="Realisation due date in Section 4 (kept blank if omitted)")
+    parser.add_argument("--output", "-o", default="EDF_Filled.docx", help="Output filled EDF Word file")
+    parser.add_argument("--total-inr", type=Decimal, default=None, help="Override Total INR value")
+    parser.add_argument("--exchange-rate", type=Decimal, default=None, help="Override FX rate")
+    parser.add_argument("--sac", default=None, help="Override SAC code")
+    parser.add_argument("--ad-code", default=None, help="Override 7-digit AD Code")
 
     args = parser.parse_args()
+
+    if args.gui:
+        launch_gui()
+        return
+    if args.menu:
+        launch_console_menu()
+        return
 
     if not os.path.exists(args.excel):
         sys.exit(f"Error: Excel file not found: {args.excel}")
     if not os.path.exists(args.template):
         sys.exit(f"Error: Template Word file not found: {args.template}")
 
-    pan = args.pan or (args.gstin[2:12] if len(args.gstin) >= 12 else "")
-    iec = args.iec or pan
+    data = parse_excel_for_edf(args.excel)
+    if args.total_inr is not None:
+        data["total_inr"] = args.total_inr
+    if args.exchange_rate is not None:
+        data["fx_rate"] = args.exchange_rate
+    if args.sac is not None:
+        data["sac_code"] = args.sac
+        for inv in data["invoices"]:
+            inv["sac"] = args.sac
+    if args.ad_code is not None:
+        data["ad_code"] = args.ad_code
 
-    data = parse_sales_register(args.excel)
-    total_fc = sum((inv["amount"] for inv in data["invoices"]), Decimal("0.00"))
-
-    total_inr = args.total_inr
-    if total_inr is None and args.exchange_rate is not None:
-        total_inr = (total_fc * args.exchange_rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-
-    count, total_fc = generate_edf_docx(
-        template_path=args.template,
-        output_path=args.output,
-        data=data,
-        gstin=args.gstin,
-        pan=pan,
-        iec=iec,
-        bank_name=args.bank_name,
-        bank_branch=args.bank_branch,
-        account_no=args.account_no,
-        ifsc=args.ifsc,
-        ad_code=args.ad_code,
-        sac_code=args.sac,
-        service_desc=args.service_desc,
-        row_service_desc=args.row_desc,
-        total_inr=total_inr,
-        form_no=args.form_no,
-        sign_date=args.sign_date,
-        realisation_date=args.realisation_date,
-    )
-
+    count, total_fc, total_inr = generate_edf_docx(args.template, args.output, data)
     print(f"Generated '{args.output}' from '{args.excel}'")
     print(f"  Exporter    : {data['exporter_name']}")
     print(f"  Invoices    : {count}")

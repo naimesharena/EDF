@@ -1,32 +1,43 @@
 # Automated EDF Form Generator (`generate_edf.py`)
 
-Automatically populates the RBI **Export Declaration Form (`EDF.docx`)** using **Section 2B** directly from a Tally / Excel Sales Register (`.xls` / `.xlsx`), with **zero external Python package dependencies** (uses Python's built-in library only).
+Generates a populated RBI **Export Declaration Form (`EDF_Filled.docx`)** directly from your Excel sheet (`ewpl.xlsx` / `ewpl.xls`), with a **desktop file-picker window** so it never opens and shuts immediately when double-clicked.
 
-## Quick Usage
+---
 
-### 1. Generate with an exact Total INR value
+## 1. How to Run (GUI File Selection Menu)
+
+* **On Windows:** Double-click **`Run_EDF_Generator.bat`** (or double-click **`generate_edf.py`**).
+* A window (**EDF Word Form Generator**) will open where you can:
+  1. Click **Browse...** to select your Excel file (`.xlsx` or `.xls`).
+  2. Confirm or change `EDF.docx` template and the output Word filename.
+  3. Click **Generate EDF Word File** — a confirmation popup shows the invoice count and total INR in words!
+* *(If run on a server/terminal without a GUI display, it automatically shows an interactive numbered menu and waits for `Enter` before closing.)*
+
+---
+
+## 2. Excel Sheet Structure (`ewpl.xlsx` / `ewpl.xls`)
+
+Your Excel workbook now contains **all required fields mapped to `EDF.docx`** across two tabs:
+
+1. **`Sales Register` Tab (Mapped to Section 2B Table):**
+   * Standard Tally columns (`A` to `I`): `Date`, `Particulars`, `Buyer Address`, `Voucher Type`, `Voucher No.`, `Voucher Ref. No.`, `GSTIN/UIN`, `Gross Total`, `Programing Income- Export`
+   * **Added EDF Section 2B columns (`J` to `P`)**:
+     * `J`: **Country** (`USA`, `Canada`, `UK`, etc. — also auto-detected if left blank)
+     * `K`: **Currency** (`USD`)
+     * `L`: **Net Realisable Value**
+     * `M`: **Contract No. & Date** *(leave blank to keep blank in Word)*
+     * `N`: **Description of Services** (`Programming Services`)
+     * `O`: **SAC Code** (`998313`)
+     * `P`: **Remarks** *(leave blank to keep blank in Word)*
+
+2. **`EDF Details` Tab (Mapped to Section 1 & Section 4):**
+   * Contains Company GSTIN (`24AAECE6208R1ZB`), IE Code, PAN, ICICI Bank Vapi details, `SAC Code`, `Total INR Value` (`4284812.89`), `AD Code`, `Form No`, `Realisation Due Date`, and `Declaration Signing Date`.
+   * Any field left blank in Column B stays cleanly blank in the generated Word form.
+
+---
+
+## 3. Optional Command-Line Mode (Non-Interactive)
+
 ```bash
-python3 generate_edf.py --excel ewpl.xls --total-inr 4284812.89
+python3 generate_edf.py --cli --excel ewpl.xlsx --output EDF_Filled.docx
 ```
-
-### 2. Generate using a USD-to-INR exchange rate
-```bash
-python3 generate_edf.py --excel ewpl.xls --exchange-rate 95.17
-```
-
-### 3. Custom output path, SAC code, or AD code
-```bash
-python3 generate_edf.py \
-  --excel next_month_sales.xlsx \
-  --output EDF_Nov_2026.docx \
-  --total-inr 5120450.00 \
-  --sac 998313 \
-  --ad-code 6390009
-```
-
-## What It Automates
-- Reads company name, address, and CIN from the top of the Tally Sales Register.
-- Parses every export invoice row (`Date`, `Particulars`, `Buyer Address`, `Voucher No.`, `Export Amount`), skipping the `Grand Total` line.
-- Infers destination countries (`USA`, `Canada`, `UK`, etc.) from buyer addresses.
-- Converts the INR total into Indian numbering format (`42,84,812.89`) and words (*Rupees Forty-Two Lakh... Only*).
-- Dynamically expands **Section 2B** of `EDF.docx` to fit any number of invoices plus a `Total` row, while keeping unconfirmed and non-applicable fields blank.
